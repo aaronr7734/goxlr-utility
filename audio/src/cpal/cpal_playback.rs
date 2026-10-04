@@ -8,8 +8,11 @@ use rb::{Producer, RB, RbConsumer, RbInspector, RbProducer, SpscRb};
 use rubato::{FftFixedIn, Resampler};
 use std::panic::catch_unwind;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(target_os = "macos")]
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
+use symphonia::core::audio::SignalSpec;
 
 // Create a 50ms Buffer Size for playback, this should be short enough to ensure there aren't
 // any obvious delays when playing samples.
@@ -19,11 +22,15 @@ pub(crate) struct CpalPlayback {
     stream: Option<Stream>,
     stream_closed: Arc<AtomicBool>,
 
-    buffer: SpscRb<f32>,
+    buffer: Arc<SpscRb<f32>>,
     buffer_producer: Producer<f32>,
 
     // Resampler Related Variables..
     resampler: Option<CpalResampler>,
+
+    // On macOS the stream isn't held above, and isn't closed when playback stops.
+    #[cfg(target_os = "macos")]
+    kept: Option<KeptStream>,
 }
 
 struct CpalResampler {
@@ -34,78 +41,287 @@ struct CpalResampler {
     interleaved: Vec<f32>,
 }
 
-impl OpenOutputStream for CpalPlayback {
-    fn open(spec: AudioSpecification) -> Result<Box<dyn AudioOutput>> {
-        let device = match catch_unwind(|| CpalConfiguration::get_device(spec.device, false)) {
-            Ok(Ok(device)) => device,
-            Ok(Err(e)) => bail!("Error Fetching Device: {}", e),
-            Err(e) => bail!("PANIC attempting to Fetch Device! {:#?}", e),
-        };
+// A stream which has been started, with what's needed to play through it.
+struct StartedStream {
+    stream: Stream,
+    stream_closed: Arc<AtomicBool>,
+    buffer: Arc<SpscRb<f32>>,
+    sample_rate: u32,
+}
 
-        let config = if cfg!(target_os = "windows") {
-            // Windows expects the file to be resampled to the output config, so we can't use the
-            // input audio. Instead, we gotta resample.
-            match catch_unwind(|| device.default_output_config()) {
-                Ok(Ok(output)) => output.config(),
-                Ok(Err(e)) => bail!("Unable to get Default Stream: {}", e),
-                Err(e) => bail!("PANIC Attempting to Default Stream: {:#?}", e),
-            }
-        } else {
-            // MacOS will resample inside CoreAudio, so we send the samples directly.
-            cpal::StreamConfig {
-                channels: spec.spec.channels.count() as cpal::ChannelCount,
-                sample_rate: cpal::SampleRate(spec.spec.rate),
-                buffer_size: cpal::BufferSize::Fixed(64),
-            }
-        };
+// What passes between a running stream and whatever is playing through it.
+struct StreamControl {
+    // Set to have the stream fade out what it's playing, and drop whatever else it has been given.
+    cut_short: AtomicBool,
 
-        // Before we go any further, is the channel count of the audio correct?
-        if spec.spec.channels.count() != 2 {
-            bail!("Only stereo audio is supported");
+    // When the stream last asked for audio, in milliseconds since `started`.
+    last_asked: AtomicU64,
+    started: Instant,
+}
+
+impl StreamControl {
+    fn new() -> Self {
+        Self {
+            cut_short: AtomicBool::new(false),
+            last_asked: AtomicU64::new(0),
+            started: Instant::now(),
+        }
+    }
+}
+
+/// A stream on macOS, which is left running when the playback using it ends, and plays silence
+/// until the next playback takes it up.
+///
+/// Opening a stream for each sample and closing it afterwards starts and stops the device every
+/// time. Starting it holds up the sample, and when it stops, a device which passes its audio on
+/// to another (as Loopback's do) loses whatever is still on its way, which is heard as a click.
+///
+/// A stream can't be handed from one thread to another, so each has a thread of its own, which
+/// closes the stream when `_holder` is dropped.
+#[cfg(target_os = "macos")]
+struct KeptStream {
+    device: Option<String>,
+    sample_rate: u32,
+
+    stream_closed: Arc<AtomicBool>,
+    buffer: Arc<SpscRb<f32>>,
+    control: Arc<StreamControl>,
+
+    _holder: mpsc::Sender<()>,
+}
+
+// The streams which nothing is playing through at the moment.
+#[cfg(target_os = "macos")]
+static IDLE_STREAMS: Mutex<Vec<KeptStream>> = Mutex::new(Vec::new());
+
+#[cfg(target_os = "macos")]
+impl KeptStream {
+    /// Takes the idle stream for the device, or starts one if there isn't one.
+    fn open(device: Option<String>, spec: SignalSpec) -> Result<Self> {
+        if let Ok(mut idle) = IDLE_STREAMS.lock() {
+            // Dropping a stream closes it. That's done for any which have stopped running, and
+            // for any on this device at a sample rate other than the one wanted now.
+            idle.retain(|kept| {
+                kept.is_running() && (kept.device != device || kept.sample_rate == spec.rate)
+            });
+
+            if let Some(position) = idle.iter().position(|kept| kept.device == device) {
+                return Ok(idle.swap_remove(position));
+            }
         }
 
-        // Calculate the buffer size based on the sample count in BUFFER_SIZE milliseconds..
-        let size = (BUFFER_SIZE * config.sample_rate.0 as usize) / 1000;
-        let buffer_length = size * config.channels as usize;
+        debug!("Starting Playback Stream on {:?}", device);
+        Self::start(device, spec)
+    }
 
-        // Create the Actual Buffer
-        let buffer = SpscRb::<f32>::new(buffer_length);
-        let buffer_producer = buffer.producer();
-        let buffer_consumer = buffer.consumer();
+    fn start(device: Option<String>, spec: SignalSpec) -> Result<Self> {
+        let control = Arc::new(StreamControl::new());
+        let (started, starting) = mpsc::channel();
+        let (holder, held) = mpsc::channel::<()>();
 
-        // Prepare a bool to close the reader if CPAL throws an error..
-        let stream_closed = Arc::new(AtomicBool::new(false));
-        let stream_closed_inner = stream_closed.clone();
+        let (stream_device, stream_control) = (device.clone(), control.clone());
+        std::thread::spawn(
+            move || match start_stream(stream_device, spec, stream_control) {
+                Ok(StartedStream {
+                    stream,
+                    stream_closed,
+                    buffer,
+                    sample_rate,
+                }) => {
+                    let _ = started.send(Ok((stream_closed, buffer, sample_rate)));
 
-        let stream = device.build_output_stream(
-            &config,
-            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                // Read from the ring buffer, and write them to the data array
-                let written = buffer_consumer.read(data).unwrap_or(0);
-
-                // Data expects a certain number of samples, if we didn't get enough from above,
-                // mute anything afterwards as we're probably EoS
-                data[written..].iter_mut().for_each(|s| *s = 0.0);
+                    // This returns when the other end is dropped, and the stream is then closed.
+                    let _ = held.recv();
+                    drop(stream);
+                }
+                Err(error) => {
+                    let _ = started.send(Err(error));
+                }
             },
-            move |e| {
-                warn!("Error on Playback Stream, Stopping.. {}", e);
-                stream_closed_inner.store(true, Ordering::Relaxed);
-            },
-            Some(Duration::from_millis(500)),
-        )?;
-        stream.play()?;
+        );
+
+        let (stream_closed, buffer, sample_rate) = starting.recv()??;
+        Ok(Self {
+            device,
+            sample_rate,
+
+            stream_closed,
+            buffer,
+            control,
+
+            _holder: holder,
+        })
+    }
+
+    /// Whether the stream is still asking for audio. A playback would wait forever on one which
+    /// isn't, because its device has gone or for any other reason.
+    fn is_running(&self) -> bool {
+        let now = self.control.started.elapsed().as_millis() as u64;
+        let last_asked = self.control.last_asked.load(Ordering::Relaxed);
+
+        !self.stream_closed.load(Ordering::Relaxed) && now.saturating_sub(last_asked) < 250
+    }
+
+    /// Has the stream fade out what it's playing, and drop the rest of what it has been given.
+    /// Returns false if the stream doesn't do so, which it would if it were running.
+    fn cut_short(&self) -> bool {
+        if self.buffer.is_empty() {
+            return true;
+        }
+
+        self.control.cut_short.store(true, Ordering::Relaxed);
+
+        let asked = Instant::now();
+        while self.control.cut_short.load(Ordering::Relaxed) {
+            if self.stream_closed.load(Ordering::Relaxed)
+                || asked.elapsed() > Duration::from_millis(100)
+            {
+                self.control.cut_short.store(false, Ordering::Relaxed);
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// Puts the stream back when a playback has finished with it, ready for the next.
+    fn release(self) {
+        // There is only audio still waiting when playback was stopped part way through, and it
+        // mustn't be left to be heard at the start of whatever plays next.
+        if self.cut_short()
+            && self.is_running()
+            && let Ok(mut idle) = IDLE_STREAMS.lock()
+        {
+            idle.push(self);
+        }
+    }
+}
+
+/// Opens a stream on the device and starts it. It plays whatever is written to the buffer which
+/// is returned with it, and silence when there is nothing there.
+fn start_stream(
+    device: Option<String>,
+    spec: SignalSpec,
+    control: Arc<StreamControl>,
+) -> Result<StartedStream> {
+    let device = match catch_unwind(|| CpalConfiguration::get_device(device, false)) {
+        Ok(Ok(device)) => device,
+        Ok(Err(e)) => bail!("Error Fetching Device: {}", e),
+        Err(e) => bail!("PANIC attempting to Fetch Device! {:#?}", e),
+    };
+
+    let config = if cfg!(target_os = "windows") {
+        // Windows expects the file to be resampled to the output config, so we can't use the
+        // input audio. Instead, we gotta resample.
+        match catch_unwind(|| device.default_output_config()) {
+            Ok(Ok(output)) => output.config(),
+            Ok(Err(e)) => bail!("Unable to get Default Stream: {}", e),
+            Err(e) => bail!("PANIC Attempting to Default Stream: {:#?}", e),
+        }
+    } else {
+        // MacOS will resample inside CoreAudio, so we send the samples directly.
+        cpal::StreamConfig {
+            channels: spec.channels.count() as cpal::ChannelCount,
+            sample_rate: cpal::SampleRate(spec.rate),
+            buffer_size: cpal::BufferSize::Fixed(64),
+        }
+    };
+
+    // Before we go any further, is the channel count of the audio correct?
+    if spec.channels.count() != 2 {
+        bail!("Only stereo audio is supported");
+    }
+
+    // Calculate the buffer size based on the sample count in BUFFER_SIZE milliseconds..
+    let size = (BUFFER_SIZE * config.sample_rate.0 as usize) / 1000;
+    let buffer_length = size * config.channels as usize;
+
+    // Create the Actual Buffer
+    let buffer = Arc::new(SpscRb::<f32>::new(buffer_length));
+    let buffer_consumer = buffer.consumer();
+
+    // Prepare a bool to close the reader if CPAL throws an error..
+    let stream_closed = Arc::new(AtomicBool::new(false));
+    let stream_closed_inner = stream_closed.clone();
+
+    let channels = config.channels as usize;
+
+    let stream = device.build_output_stream(
+        &config,
+        move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+            let now = control.started.elapsed().as_millis() as u64;
+            control.last_asked.store(now, Ordering::Relaxed);
+
+            // Read from the ring buffer, and write them to the data array
+            let written = buffer_consumer.read(data).unwrap_or(0);
+
+            // Data expects a certain number of samples, if we didn't get enough from above,
+            // mute anything afterwards as we're probably EoS
+            data[written..].iter_mut().for_each(|s| *s = 0.0);
+
+            // When playback is cut short, fade out what was just read so that it doesn't end
+            // with a click, and drop the rest of what's waiting.
+            if control.cut_short.load(Ordering::Relaxed) {
+                let frames = (written / channels).max(1) as f32;
+                for (index, frame) in data[..written].chunks_mut(channels).enumerate() {
+                    let volume = 1.0 - index as f32 / frames;
+                    frame.iter_mut().for_each(|s| *s *= volume);
+                }
+
+                let _ = buffer_consumer.skip_pending();
+                control.cut_short.store(false, Ordering::Relaxed);
+            }
+        },
+        move |e| {
+            warn!("Error on Playback Stream, Stopping.. {}", e);
+            stream_closed_inner.store(true, Ordering::Relaxed);
+        },
+        Some(Duration::from_millis(500)),
+    )?;
+    stream.play()?;
+
+    Ok(StartedStream {
+        stream,
+        stream_closed,
+        buffer,
+        sample_rate: config.sample_rate.0,
+    })
+}
+
+impl OpenOutputStream for CpalPlayback {
+    fn open(spec: AudioSpecification) -> Result<Box<dyn AudioOutput>> {
+        #[cfg(target_os = "macos")]
+        let (stream, kept) = (None, KeptStream::open(spec.device, spec.spec)?);
+        #[cfg(target_os = "macos")]
+        let (stream_closed, buffer, sample_rate) = (
+            kept.stream_closed.clone(),
+            kept.buffer.clone(),
+            kept.sample_rate,
+        );
+
+        #[cfg(not(target_os = "macos"))]
+        let (stream, stream_closed, buffer, sample_rate) = {
+            let control = Arc::new(StreamControl::new());
+            let started = start_stream(spec.device, spec.spec, control)?;
+            (
+                Some(started.stream),
+                started.stream_closed,
+                started.buffer,
+                started.sample_rate,
+            )
+        };
 
         // Do we need to resample?
-        let resampler = if spec.spec.rate != config.sample_rate.0 {
+        let resampler = if spec.spec.rate != sample_rate {
             debug!(
                 "Creating Resampler from {} to {} using Buffer: {}",
-                spec.spec.rate, config.sample_rate.0, spec.buffer
+                spec.spec.rate, sample_rate, spec.buffer
             );
 
             // Create a resampler..
             let resampler = FftFixedIn::<f32>::new(
                 spec.spec.rate as usize,
-                config.sample_rate.0 as usize,
+                sample_rate as usize,
                 spec.buffer,
                 2,
                 spec.spec.channels.count(),
@@ -130,13 +346,16 @@ impl OpenOutputStream for CpalPlayback {
         };
 
         Ok(Box::new(Self {
-            stream: Some(stream),
+            stream,
             stream_closed,
 
+            buffer_producer: buffer.producer(),
             buffer,
-            buffer_producer,
 
             resampler,
+
+            #[cfg(target_os = "macos")]
+            kept: Some(kept),
         }))
     }
 }
@@ -259,6 +478,14 @@ impl AudioOutput for CpalPlayback {
     }
 
     fn stop(&mut self) {
+        // The stream carries on running, so it's only this use of it which is closed.
+        #[cfg(target_os = "macos")]
+        if let Some(kept) = self.kept.take() {
+            self.stream_closed = Arc::new(AtomicBool::new(true));
+            kept.release();
+            return;
+        }
+
         // We're going to take the stream and drop it, this should stop playback immediately.
         self.stream_closed.store(true, Ordering::Relaxed);
         self.stream.take();
