@@ -223,7 +223,11 @@ fn start_stream(
         cpal::StreamConfig {
             channels: spec.channels.count() as cpal::ChannelCount,
             sample_rate: cpal::SampleRate(spec.rate),
-            buffer_size: cpal::BufferSize::Fixed(64),
+
+            // The stream asks for this many frames at a time, here every 5ms. With the 64 this
+            // used to be, there's so little time to hand them over that it's sometimes missed,
+            // which is heard as a click.
+            buffer_size: cpal::BufferSize::Fixed(256),
         }
     };
 
