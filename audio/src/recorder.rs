@@ -406,24 +406,18 @@ impl BufferedRecorder {
     }
 
     fn is_audio(&self, ebu_r128: &mut EbuR128, samples: &[f32]) -> Result<bool> {
-        // We're going to check this on a 8 frame basis..
-        for samples in samples.chunks(16) {
-            ebu_r128.add_frames_f32(samples)?;
+        // Audio counts once its momentary loudness passes this level, so that a recording doesn't
+        // begin with silence. GOXLR_RECORD_THRESHOLD_DB replaces the default of -45.
+        let threshold = std::env::var("GOXLR_RECORD_THRESHOLD_DB")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(-45.0);
 
-            // We're now going to take a look at the 'Loudness' of these 8 frames..
-            if let Ok(loudness) = ebu_r128.loudness_window((samples.len() / 2) as u32) {
-                // We have a target of -23dB, work out the distance from there..
-                let target = -23.0;
-                let gain_db = target - loudness;
-                let value = f64::powf(10., gain_db / 20.);
-
-                // So when we get here, loudness * value = -23dB, this gives 'value' a linear
-                // distance from the target, so if we're having to multiply the samples over 200
-                // times to get there, the source audio is likely too quiet to use.
-                if value < 200. {
-                    return Ok(true);
-                }
-            }
+        ebu_r128.add_frames_f32(samples)?;
+        if let Ok(loudness) = ebu_r128.loudness_momentary()
+            && loudness > threshold
+        {
+            return Ok(true);
         }
 
         Ok(false)
