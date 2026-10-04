@@ -95,6 +95,38 @@ impl TTS {
                             .filter(|rate| *rate > 0.0)
                             .unwrap_or(0.75);
                         let _ = tts.set_rate(rate.min(tts.max_rate()));
+
+                        // With no voice chosen, macOS speaks with a fallback voice instead of
+                        // the system voice. Choose the one in GOXLR_TTS_VOICE (an identifier or
+                        // a name), or Reed when it is not set.
+                        #[cfg(feature = "tts")]
+                        {
+                            let wanted = std::env::var("GOXLR_TTS_VOICE")
+                                .unwrap_or_else(|_| "com.apple.eloquence.en-US.Reed".to_string());
+                            if let Ok(voices) = tts.voices() {
+                                let voice = voices
+                                    .iter()
+                                    .find(|voice| voice.id().eq_ignore_ascii_case(&wanted))
+                                    .or_else(|| {
+                                        voices.iter().find(|voice| {
+                                            voice.name().eq_ignore_ascii_case(&wanted)
+                                        })
+                                    });
+                                match voice {
+                                    Some(voice) => match tts.set_voice(voice) {
+                                        Ok(()) => {
+                                            info!("TTS voice: {}, rate: {}", voice.id(), rate)
+                                        }
+                                        Err(e) => {
+                                            warn!("Unable to set TTS voice {}: {:?}", wanted, e)
+                                        }
+                                    },
+                                    None => {
+                                        warn!("TTS voice {} not found, using the default", wanted)
+                                    }
+                                }
+                            }
+                        }
                     }
                     tts
                 }
