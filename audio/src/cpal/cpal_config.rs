@@ -1,6 +1,12 @@
 use anyhow::{Result, bail};
 use cpal::Device;
 use cpal::traits::{DeviceTrait, HostTrait};
+#[cfg(not(target_os = "windows"))]
+use std::sync::Mutex;
+
+// The output device last found by name, kept so it isn't searched for on every playback.
+#[cfg(not(target_os = "windows"))]
+static OUTPUT_DEVICE: Mutex<Option<(String, Device)>> = Mutex::new(None);
 
 pub struct CpalConfiguration {}
 
@@ -63,10 +69,19 @@ impl CpalConfiguration {
     // We'll CFG NOT WINDOWS here, this file isn't included on Linux, so this implies MacOS
     #[cfg(not(target_os = "windows"))]
     pub(crate) fn get_device(device: Option<String>, input: bool) -> Result<Device> {
+        // Searching every device takes a few hundred milliseconds, which is heard as a delay each
+        // time a sample starts, so reuse the last output device for as long as it is still there.
+        if !input
+            && let Some(device_name) = &device
+            && let Some(cached) = CpalConfiguration::cached_output(device_name)
+        {
+            return Ok(cached);
+        }
+
         let mut cpal_device = None;
 
         // Basically, if *ANYTHING* goes wrong here, we'll fall through to default.
-        if let Some(device_name) = device
+        if let Some(device_name) = &device
             && let Some(position) = device_name.find('*')
         {
             let str_host = &device_name[0..position];
@@ -103,8 +118,14 @@ impl CpalConfiguration {
             }
         }
 
-        if let Some(device) = cpal_device {
-            Ok(device)
+        if let Some(found) = cpal_device {
+            if !input
+                && let Some(device_name) = device
+                && let Ok(mut cache) = OUTPUT_DEVICE.lock()
+            {
+                *cache = Some((device_name, found.clone()));
+            }
+            Ok(found)
         } else {
             let host = cpal::default_host();
             let default_device = if input {
@@ -118,6 +139,19 @@ impl CpalConfiguration {
                 None => bail!("Unable to find Default Device"),
             }
         }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn cached_output(device_name: &str) -> Option<Device> {
+        let cache = OUTPUT_DEVICE.lock().ok()?;
+        let (cached_name, device) = cache.as_ref()?;
+        let (_, name) = device_name.split_once('*')?;
+
+        // A device that has been unplugged no longer answers to its name, so it's searched for.
+        if cached_name == device_name && device.name().ok().as_deref() == Some(name) {
+            return Some(device.clone());
+        }
+        None
     }
 
     pub(crate) fn get_outputs() -> Vec<String> {
