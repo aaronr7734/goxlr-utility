@@ -272,6 +272,18 @@ impl Player {
 
         let mut mono_playback = false;
 
+        // When a sample plays through to its end, the last few milliseconds are faded out, as
+        // audio which simply stops part way through a sound is heard as a click. The output is
+        // always stereo, so the end and the 10ms fade are both counted in pairs of samples.
+        let fade_out = match (
+            tail,
+            stop_sample.or(frames.map(|frames| frames * 2)),
+            sample_rate,
+        ) {
+            (true, Some(end), Some(rate)) => Some((end, (rate as u64 / 100) * 2)),
+            _ => None,
+        };
+
         // Loop over the input file..
         let result = 'main: loop {
             let packet = match reader.next_packet() {
@@ -363,6 +375,18 @@ impl Player {
                         if let Some(gain) = self.gain {
                             for sample in samples.iter_mut() {
                                 *sample *= gain as f32;
+                            }
+                        }
+
+                        if let Some((end, length)) = fade_out
+                            && samples_processed + samples.len() as u64 + length > end
+                        {
+                            for (index, sample) in samples.iter_mut().enumerate() {
+                                let remaining =
+                                    end.saturating_sub(samples_processed + index as u64);
+                                if remaining < length {
+                                    *sample *= (remaining / 2) as f32 / (length / 2) as f32;
+                                }
                             }
                         }
 
