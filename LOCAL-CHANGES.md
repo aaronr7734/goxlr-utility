@@ -69,64 +69,52 @@ That lasts until logout. To keep a value, change the default in the code (`daemo
 When speech is first used the daemon's log records the voice and rate it chose, as
 `TTS voice: ..., rate: ...`.
 
-## Build
+## Build and install
 
-Needs Homebrew's `rust` and `libusb`.
-
-```sh
-cd ~/dev/external/goxlr/goxlr-utility
-LIBUSB_STATIC=1 cargo build --release --all-features -p goxlr-daemon
-```
-
-`LIBUSB_STATIC=1` builds libusb into the daemon, as the official one has it. Without it the
-daemon depends on Homebrew's copy. Check with:
+One command does all of it:
 
 ```sh
-otool -L target/release/goxlr-daemon | grep -ci homebrew    # must print 0
-target/release/goxlr-daemon --version
+goxlr-install-daemon
 ```
 
-A first build takes a few minutes and leaves a `target` folder of 2 to 3GB, which can be deleted
-once the daemon is installed.
+It is one of the personal tools, `~/dev/tools/goxlr/install_daemon.py`, with its tests beside it.
+That file is the reference for the exact steps. In order, it:
 
-## Install
+1. Refuses to go on unless this folder is on `local-changes` with nothing uncommitted.
+2. Builds the daemon with `LIBUSB_STATIC=1 cargo build --release --all-features -p goxlr-daemon`.
+   That needs Homebrew's `rust` and `libusb`. `LIBUSB_STATIC=1` builds libusb into the daemon, as
+   the official one has it. Without it the daemon depends on Homebrew's copy.
+3. Checks the build: the same version as the app, containing the changes, and not depending on
+   Homebrew.
+4. Swaps it into the app, keeping the official daemon beside it as `goxlr-daemon.official`. The
+   app's folder belongs to root, so it asks for an administrator's password, which means a
+   person has to run it in Terminal.
+5. Restarts the daemon through launchd and waits for it to answer.
+6. Puts the interface back in the browser and logging back to `Info` if either has changed.
+7. Offers to delete the `target` folder, 2 to 3GB which only the next build needs.
 
-The app's folder belongs to root, so this needs an administrator's password. It keeps the
-official daemon as `goxlr-daemon.official` the first time, and afterwards only replaces the
-changed one:
-
-```sh
-sudo sh -c "cd '/Applications/GoXLR Utility.app/Contents/MacOS' && { [ -e goxlr-daemon.official ] && rm -f goxlr-daemon || mv goxlr-daemon goxlr-daemon.official; } && cp '$HOME/dev/external/goxlr/goxlr-utility/target/release/goxlr-daemon' goxlr-daemon && chown root:admin goxlr-daemon && chmod 755 goxlr-daemon && echo Swap complete"
-```
-
-Then restart the daemon and check it:
-
-```sh
-launchctl kickstart -k gui/$(id -u)/com.github.goxlr-on-linux.goxlr-utility
-curl -s http://localhost:14564/api/get-devices
-```
-
-In what comes back, `config.daemon_version` is the version, `config.log_level` should be `Info`,
-`config.activation.active_path` should be `null` (the interface opens in the browser), and
-`mixers` should hold the mixer with its profile.
+`goxlr-install-daemon --dry-run` does steps 1 to 3 and says what the rest would do.
 
 ## Go back to the official daemon
 
 ```sh
-sudo sh -c "cd '/Applications/GoXLR Utility.app/Contents/MacOS' && [ -e goxlr-daemon.official ] && rm -f goxlr-daemon && mv goxlr-daemon.official goxlr-daemon && echo Official daemon restored"
-launchctl kickstart -k gui/$(id -u)/com.github.goxlr-on-linux.goxlr-utility
+goxlr-install-daemon --official
 ```
 
 ## Move to a new official version
 
 1. Download the Apple Silicon installer (`goxlr-utility-macos-<version>-m1.pkg`) from
    <https://github.com/GoXLR-on-Linux/goxlr-utility/releases> and run it.
-2. Restart the daemon with the `launchctl kickstart` line above, and check it as above. See the
-   pitfalls below: the installer changes one setting, and the old daemon can get stuck.
-3. Look in the app's `Contents/MacOS` folder. If `goxlr-daemon.official` is still there it is the
-   old version's, so delete it, or the install step above would keep it and throw away the new
-   official daemon.
-4. Bring the changes onto the new version, by merging so that the history on the private copy
+2. Restart the daemon and see that the new version is running. See the pitfalls below: the
+   installer changes one setting, and the old daemon can get stuck.
+
+   ```sh
+   launchctl kickstart -k gui/$(id -u)/com.github.goxlr-on-linux.goxlr-utility
+   curl -s http://localhost:14564/api/get-devices
+   ```
+
+   In what comes back, `config.daemon_version` is the version.
+3. Bring the changes onto the new version, by merging so that the history on the private copy
    isn't rewritten:
 
    ```sh
@@ -135,16 +123,20 @@ launchctl kickstart -k gui/$(id -u)/com.github.goxlr-on-linux.goxlr-utility
    ```
 
    Where the project has since made one of these changes itself, drop ours. Update "Based on" at
-   the top of this file.
-5. Build, install, restart and check, as above. Then test by ear: a speaking button, a sample
-   played to its end several times, a sample restarted part way, and a new recording.
-6. Commit and push.
+   the top of this file, and commit.
+4. Run `goxlr-install-daemon`. Until the merge is done it refuses, because the build and the app
+   are different versions. If the installer left the old version's `goxlr-daemon.official`
+   behind, the tool replaces it with the new official daemon.
+5. Test by ear: a speaking button, a sample played to its end several times, a sample restarted
+   part way, and a new recording.
+6. Push.
 
 ## Pitfalls
 
-- **Stop and start the daemon through launchd only.** `launchctl kickstart -k` as above. A plain
-  `kill` or `pkill` leaves the daemon half shut down and still holding its socket. If that
-  happens, `kill -KILL` it, then `kickstart`.
+- **Stop and start the daemon through launchd only,** with
+  `launchctl kickstart -k gui/$(id -u)/com.github.goxlr-on-linux.goxlr-utility`. A plain `kill` or
+  `pkill` leaves the daemon half shut down and still holding its socket. If that happens,
+  `kill -KILL` it, then `kickstart`.
 - **The first start after the daemon file changes is rejected by macOS** (the crash report says
   "Code Signature Invalid" and "Launch Constraint Violation"). launchd tries again about ten
   seconds later and that start works. Wait for it before deciding anything is wrong.
