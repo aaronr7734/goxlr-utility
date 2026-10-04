@@ -25,6 +25,13 @@ pub fn get_audio_outputs() -> Vec<String> {
     }
 }
 
+/// Finds an output device ahead of its first use, as the search holds up the first playback.
+#[cfg(target_os = "macos")]
+pub fn prepare_output(device: String) {
+    use crate::cpal::cpal_config::CpalConfiguration;
+    let _ = CpalConfiguration::get_device(Some(device), false);
+}
+
 pub fn get_audio_inputs() -> Vec<String> {
     #[cfg(target_os = "linux")]
     {

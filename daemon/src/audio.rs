@@ -130,6 +130,12 @@ impl AudioHandler {
         // Attempt to do an early-find on the output device, if this fails we'll try again
         // when a sample is played back.
         handler.find_device(true);
+
+        // Have the audio library find the device too, so the first sample played isn't held up.
+        #[cfg(target_os = "macos")]
+        if let Some(device) = handler.output_device.clone() {
+            thread::spawn(move || goxlr_audio::prepare_output(device));
+        }
         Ok(handler)
     }
 
