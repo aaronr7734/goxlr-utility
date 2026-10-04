@@ -490,4 +490,11 @@ impl AudioOutput for CpalPlayback {
         self.stream_closed.store(true, Ordering::Relaxed);
         self.stream.take();
     }
+
+    #[cfg(target_os = "macos")]
+    fn cut_short(&mut self) {
+        if let Some(kept) = &self.kept {
+            kept.cut_short();
+        }
+    }
 }

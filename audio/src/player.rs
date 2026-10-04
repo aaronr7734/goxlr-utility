@@ -12,7 +12,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use crate::AtomicF64;
-use crate::audio::{AudioSpecification, get_output};
+use crate::audio::{AudioOutput, AudioSpecification, get_output};
 use symphonia::core::audio::{Layout, SampleBuffer, SignalSpec};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::{SeekMode, SeekTo};
@@ -246,7 +246,7 @@ impl Player {
         }
 
         // Audio Output Device..
-        let mut audio_output = None;
+        let mut audio_output: Option<Box<dyn AudioOutput>> = None;
 
         // Create a Decoder..
         let decoder_opts = Default::default();
@@ -302,6 +302,11 @@ impl Player {
                         };
 
                         if let Ok(seeked_to) = reader.seek(SeekMode::Accurate, seek_time) {
+                            // Don't hold the restart up for what's left of the ending.
+                            if let Some(audio_output) = &mut audio_output {
+                                audio_output.cut_short();
+                            }
+
                             decoder.reset();
                             samples_processed = seeked_to.actual_ts * channels as u64;
                             continue;
@@ -414,6 +419,9 @@ impl Player {
                             } else {
                                 // No fade duration, clear out sample buffer and end.
                                 debug!("Stop Requested, No Fade Out set, Stopping Playback.");
+                                if let Some(audio_output) = &mut audio_output {
+                                    audio_output.cut_short();
+                                }
                                 break 'main Ok(());
                             }
                         }
@@ -445,7 +453,13 @@ impl Player {
                         }
 
                         if self.restart_track.load(Ordering::Relaxed) {
-                            // We've been prompted to restart the current track..
+                            // We've been prompted to restart the current track. What has
+                            // been written already would go on playing for a moment, and then
+                            // jump to the start, which can be heard as a click.
+                            if let Some(audio_output) = &mut audio_output {
+                                audio_output.cut_short();
+                            }
+
                             let start_frame = first_frame.unwrap_or_default();
 
                             let seek_time = SeekTo::TimeStamp {

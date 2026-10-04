@@ -13,6 +13,10 @@ pub trait AudioOutput {
     fn write(&mut self, samples: &[f32]) -> Result<()>;
     fn flush(&mut self);
     fn stop(&mut self);
+
+    /// Stops playing what has been written so far, where the output is able to do that without
+    /// it being heard as a click. Elsewhere, what has been written plays out as it always has.
+    fn cut_short(&mut self) {}
 }
 
 pub trait AudioInput {
