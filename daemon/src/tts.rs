@@ -24,6 +24,9 @@ impl TTS {
     }
 
     pub async fn listen(&mut self, mut rx: Receiver<String>, mut shutdown: Shutdown) {
+        #[cfg(feature = "tts")]
+        self.warm_up().await;
+
         let mut ticker = time::interval(Duration::from_secs(5));
 
         loop {
@@ -40,6 +43,27 @@ impl TTS {
                     self.speak_tts(message).await;
                 },
             }
+        }
+    }
+
+    /// The first thing spoken on macOS is held up while the voice loads. When speech is turned on,
+    /// load it as the service starts, by saying something with the volume at nothing.
+    #[cfg(feature = "tts")]
+    async fn warm_up(&mut self) {
+        if !cfg!(target_os = "macos") || self.settings.get_tts_enabled().await != Some(true) {
+            return;
+        }
+
+        // An empty message says nothing, but sets up the voice and rate.
+        self.speak_tts(String::new()).await;
+
+        // The volume is read as each message is spoken, so it can go straight back afterwards.
+        if let Some(tts) = &mut self.tts
+            && let Ok(volume) = tts.get_volume()
+            && tts.set_volume(tts.min_volume()).is_ok()
+        {
+            let _ = tts.speak("ready", true);
+            let _ = tts.set_volume(volume);
         }
     }
 
