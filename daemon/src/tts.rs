@@ -93,7 +93,7 @@ impl TTS {
                             .ok()
                             .and_then(|value| value.parse::<f32>().ok())
                             .filter(|rate| *rate > 0.0)
-                            .unwrap_or(0.75);
+                            .unwrap_or(0.8);
                         let _ = tts.set_rate(rate.min(tts.max_rate()));
 
                         // With no voice chosen, macOS speaks with a fallback voice instead of
