@@ -8,6 +8,8 @@ use std::io::ErrorKind::UnexpectedEof;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use crate::AtomicF64;
 use crate::audio::{AudioSpecification, get_output};
@@ -17,6 +19,26 @@ use symphonia::core::formats::{SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::probe::{Hint, ProbeResult};
 use symphonia::default::get_codecs;
+
+// How long the output is left running once the last of the audio has been handed to it: the
+// playback buffer (50ms), plus a margin for the device to play that out.
+const TAIL: Duration = Duration::from_millis(80);
+
+/// Waits while the last of the audio plays out, so that stopping the output doesn't cut it short.
+/// Returns true as soon as a restart is requested, as the output is still open and can carry on.
+fn restart_requested_in_tail(restart: &AtomicBool, stopping: &AtomicBool) -> bool {
+    let tail = Instant::now();
+    while tail.elapsed() < TAIL {
+        if stopping.load(Ordering::Relaxed) {
+            return false;
+        }
+        if restart.swap(false, Ordering::Relaxed) {
+            return true;
+        }
+        sleep(Duration::from_millis(1));
+    }
+    false
+}
 
 pub struct Player {
     file: PathBuf,
@@ -124,11 +146,12 @@ impl Player {
         Ok(())
     }
 
-    /// Plays the sample once. A restart asked for while the last of the audio is draining
-    /// arrives too late for `play` to seek back, so the sample is played again from the start.
+    /// Plays the sample once, leaving the output running briefly at the end so that the audio
+    /// isn't cut short, and so that a restart requested in those final moments carries straight
+    /// on. A restart which arrives later still, as the output closes, plays the sample again.
     pub fn play_once(&mut self) -> Result<()> {
         loop {
-            self.play()?;
+            self.play_internal(true)?;
 
             if self.stopping.load(Ordering::Relaxed)
                 || !self.restart_track.swap(false, Ordering::Relaxed)
@@ -145,6 +168,10 @@ impl Player {
     }
 
     pub fn play(&mut self) -> Result<()> {
+        self.play_internal(false)
+    }
+
+    fn play_internal(&mut self, tail: bool) -> Result<()> {
         let reader = &mut self.probe.format;
 
         // Grab the Track and it's ID
@@ -250,6 +277,24 @@ impl Player {
             let packet = match reader.next_packet() {
                 Ok(packet) => packet,
                 Err(err) => {
+                    // At the end of the file the output is still playing what it was last given.
+                    // A restart requested while it does can seek back and carry straight on.
+                    if tail
+                        && audio_output.is_some()
+                        && matches!(&err, Error::IoError(error) if error.kind() == UnexpectedEof)
+                        && restart_requested_in_tail(&self.restart_track, &self.stopping)
+                    {
+                        let seek_time = SeekTo::TimeStamp {
+                            ts: first_frame.unwrap_or_default(),
+                            track_id,
+                        };
+
+                        if let Ok(seeked_to) = reader.seek(SeekMode::Accurate, seek_time) {
+                            decoder.reset();
+                            samples_processed = seeked_to.actual_ts * channels as u64;
+                            continue;
+                        }
+                    }
                     break Err(err);
                 }
             };
@@ -365,7 +410,14 @@ impl Player {
                         if let Some(stop_sample) = stop_sample
                             && samples_processed >= stop_sample
                         {
-                            break Ok(());
+                            if !(tail
+                                && restart_requested_in_tail(&self.restart_track, &self.stopping))
+                            {
+                                break Ok(());
+                            }
+
+                            // A restart was requested, leave it for the check below to act on.
+                            self.restart_track.store(true, Ordering::Relaxed);
                         }
 
                         if self.restart_track.load(Ordering::Relaxed) {
