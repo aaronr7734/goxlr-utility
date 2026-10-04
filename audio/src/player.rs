@@ -124,6 +124,26 @@ impl Player {
         Ok(())
     }
 
+    /// Plays the sample once. A restart asked for while the last of the audio is draining
+    /// arrives too late for `play` to seek back, so the sample is played again from the start.
+    pub fn play_once(&mut self) -> Result<()> {
+        loop {
+            self.play()?;
+
+            if self.stopping.load(Ordering::Relaxed)
+                || !self.restart_track.swap(false, Ordering::Relaxed)
+            {
+                return Ok(());
+            }
+
+            // Reload the file for the restart..
+            self.probe = match Player::load_file(&self.file) {
+                Ok(probe) => probe,
+                Err(error) => bail!(error),
+            };
+        }
+    }
+
     pub fn play(&mut self) -> Result<()> {
         let reader = &mut self.probe.format;
 

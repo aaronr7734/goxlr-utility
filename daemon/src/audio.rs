@@ -290,6 +290,16 @@ impl AudioHandler {
         false
     }
 
+    /// Whether the sample on this button has played to its end, but hasn't been cleared up yet.
+    pub fn is_sample_finished(&self, bank: SampleBank, button: SampleButtons) -> bool {
+        if let Some(stream) = &self.active_streams[bank][button]
+            && let Some(playback) = &stream.playback
+        {
+            return playback.is_finished();
+        }
+        false
+    }
+
     pub fn get_playing_file(&self, bank: SampleBank, button: SampleButtons) -> Option<PathBuf> {
         if let Some(stream) = &self.active_streams[bank][button]
             && let Some(manager) = &stream.playback
@@ -361,7 +371,7 @@ impl AudioHandler {
             let state = player.get_state();
             let handler = thread::spawn(move || {
                 if !loop_track {
-                    let result = player.play();
+                    let result = player.play_once();
                     if let Err(error) = result {
                         warn!("Playback Error: {}", error);
                     }
