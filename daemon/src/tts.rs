@@ -87,7 +87,14 @@ impl TTS {
             let tts = match Tts::default() {
                 Ok(mut tts) => {
                     if cfg!(target_os = "macos") {
-                        let _ = tts.set_rate(tts.max_rate());
+                        // The maximum rate is unintelligible with current macOS voices, so use
+                        // the rate in GOXLR_TTS_RATE when it is set, and a slower default if not.
+                        let rate = std::env::var("GOXLR_TTS_RATE")
+                            .ok()
+                            .and_then(|value| value.parse::<f32>().ok())
+                            .filter(|rate| *rate > 0.0)
+                            .unwrap_or(0.75);
+                        let _ = tts.set_rate(rate.min(tts.max_rate()));
                     }
                     tts
                 }
