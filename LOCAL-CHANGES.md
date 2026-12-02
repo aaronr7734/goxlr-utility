@@ -17,6 +17,9 @@ Everything else in the app is the official release.
   in the fork.
 - **AI policy:** `AI_POLICY.md` is this fork's own, in place of the project's since 2026-12-02.
   When merging the project's newer code, keep ours if theirs has changed.
+- **README for visitors:** `.github/README.md` is what GitHub shows on the fork's front page,
+  ahead of the project's `README.md`, which stays untouched. When a change is added or the fork
+  moves to a new version, update its lists, its "Status" section, and its install steps to match.
 
 Read this file through before updating, rebuilding or reinstalling the app. Running the official
 installer puts the official daemon back, and the changes below are gone until the daemon is built
