@@ -40,6 +40,20 @@ fn restart_requested_in_tail(restart: &AtomicBool, stopping: &AtomicBool) -> boo
     false
 }
 
+/// What playback does when it reaches the end of the sample.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtEnd {
+    /// Stop as soon as the last of the audio has been handed to the output.
+    Stop,
+
+    /// Fade out the last few milliseconds, then leave the output running briefly so that it isn't
+    /// cut short, and so that a restart requested in that time can carry straight on.
+    Tail,
+
+    /// Go back to the start and carry on, with the same decoder and output.
+    Loop,
+}
+
 pub struct Player {
     file: PathBuf,
     probe: ProbeResult,
@@ -132,18 +146,7 @@ impl Player {
     }
 
     pub fn play_loop(&mut self) -> Result<()> {
-        while !self.stopping.load(Ordering::Relaxed) {
-            // Play the Sample..
-            self.play()?;
-
-            // Reload the file for next play..
-            let probe = Player::load_file(&self.file);
-            if probe.is_err() {
-                bail!(probe.err().unwrap());
-            }
-            self.probe = probe.unwrap();
-        }
-        Ok(())
+        self.play_internal(AtEnd::Loop)
     }
 
     /// Plays the sample once, leaving the output running briefly at the end so that the audio
@@ -151,7 +154,7 @@ impl Player {
     /// on. A restart which arrives later still, as the output closes, plays the sample again.
     pub fn play_once(&mut self) -> Result<()> {
         loop {
-            self.play_internal(true)?;
+            self.play_internal(AtEnd::Tail)?;
 
             if self.stopping.load(Ordering::Relaxed)
                 || !self.restart_track.swap(false, Ordering::Relaxed)
@@ -168,10 +171,13 @@ impl Player {
     }
 
     pub fn play(&mut self) -> Result<()> {
-        self.play_internal(false)
+        self.play_internal(AtEnd::Stop)
     }
 
-    fn play_internal(&mut self, tail: bool) -> Result<()> {
+    fn play_internal(&mut self, at_end: AtEnd) -> Result<()> {
+        let tail = at_end == AtEnd::Tail;
+        let looping = at_end == AtEnd::Loop;
+
         let reader = &mut self.probe.format;
 
         // Grab the Track and it's ID
@@ -275,6 +281,7 @@ impl Player {
         // When a sample plays through to its end, the last few milliseconds are faded out, as
         // audio which simply stops part way through a sound is heard as a click. The output is
         // always stereo, so the end and the 10ms fade are both counted in pairs of samples.
+        // A loop isn't faded, as it carries straight on from the start.
         let fade_out = match (
             tail,
             stop_sample.or(frames.map(|frames| frames * 2)),
@@ -284,16 +291,39 @@ impl Player {
             _ => None,
         };
 
+        // A loop keeps its decoder and output from one time round to the next. Opening either
+        // again at the end of the sample leaves the output without audio, heard as a gap.
+        let loop_start = first_frame.unwrap_or_default();
+
         // Loop over the input file..
         let result = 'main: loop {
             let packet = match reader.next_packet() {
                 Ok(packet) => packet,
                 Err(err) => {
+                    let end_of_file =
+                        matches!(&err, Error::IoError(error) if error.kind() == UnexpectedEof);
+
+                    if looping && end_of_file && !self.stopping.load(Ordering::Relaxed) {
+                        let seek_time = SeekTo::TimeStamp {
+                            ts: loop_start,
+                            track_id,
+                        };
+
+                        match reader.seek(SeekMode::Accurate, seek_time) {
+                            Ok(seeked_to) => {
+                                decoder.reset();
+                                samples_processed = seeked_to.actual_ts * channels as u64;
+                                continue;
+                            }
+                            Err(seek_error) => break Err(seek_error),
+                        }
+                    }
+
                     // At the end of the file the output is still playing what it was last given.
                     // A restart requested while it does can seek back and carry straight on.
                     if tail
                         && audio_output.is_some()
-                        && matches!(&err, Error::IoError(error) if error.kind() == UnexpectedEof)
+                        && end_of_file
                         && restart_requested_in_tail(&self.restart_track, &self.stopping)
                     {
                         let seek_time = SeekTo::TimeStamp {
@@ -442,6 +472,22 @@ impl Player {
                         if let Some(stop_sample) = stop_sample
                             && samples_processed >= stop_sample
                         {
+                            if looping && !self.stopping.load(Ordering::Relaxed) {
+                                let seek_time = SeekTo::TimeStamp {
+                                    ts: loop_start,
+                                    track_id,
+                                };
+
+                                match reader.seek(SeekMode::Accurate, seek_time) {
+                                    Ok(seeked_to) => {
+                                        decoder.reset();
+                                        samples_processed = seeked_to.actual_ts * channels as u64;
+                                        continue 'main;
+                                    }
+                                    Err(error) => break 'main Err(error),
+                                }
+                            }
+
                             if !(tail
                                 && restart_requested_in_tail(&self.restart_track, &self.stopping))
                             {

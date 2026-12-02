@@ -204,7 +204,7 @@ impl<'a> Device<'a> {
             .await;
 
         debug!("--- DEVICE INFO ---");
-        debug!("Serial: {:?}", &serial);
+        debug!("Serial: {:?}", serial);
         debug!("Firmware: {:?}", hardware.versions.firmware);
         debug!("DICE: {:?}", hardware.versions.dice);
         debug!("Type: {:?}", hardware.device_type);
@@ -2958,6 +2958,7 @@ impl<'a> Device<'a> {
             GoXLRCommand::SetActiveSamplerBank(bank) => {
                 self.load_sample_bank(bank).await?;
                 self.load_colour_map().await?;
+                self.update_button_states()?;
             }
             GoXLRCommand::SetMegaphoneEnabled(enabled) => {
                 self.set_megaphone(enabled).await?;
