@@ -195,9 +195,20 @@ overloads logged against streams in the last hour, and there should be none whil
 ```sh
 /usr/bin/log show --last 1h --style compact --predicate 'process == "coreaudiod" AND eventMessage CONTAINS "io_frame_counter"'
 /usr/bin/log show --last 1h --style compact --predicate 'process == "goxlr-daemon" AND eventMessage CONTAINS "skipping cycle"'
+/usr/bin/log show --last 1h --style compact --predicate 'process == "coreaudiod" AND eventMessage CONTAINS "client timeout"'
 ```
 
 Before these changes there was one at the start and one at the end of every sample played.
+
+One rare dropout remains unexplained. On 2026-12-01, about 45 seconds of continuous looping had
+one 5ms gap, part way through a pass, and coreaudiod logged "Overload possibly due to client
+timeout" at that moment, which only the last command above finds. It couldn't be made to happen
+again: 90 seconds of looping on the same code, with the Mac loaded by 24 busy processes, gave
+none. The suspects were the ring buffer between the player and the output, which takes a lock on
+every read (the `rb` crate), and the test's own recorder, a client of the same device writing
+into fresh memory. Rust's locks on macOS lend the waiting thread's priority to the one holding
+the lock, which makes the first less likely. If dropouts are ever heard, a lock-free ring buffer
+such as `rtrb` would rule that one out.
 
 ## Testing without listening
 
