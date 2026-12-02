@@ -4,7 +4,11 @@ This branch, `local-changes`, is the official GoXLR Utility with a handful of ch
 daemon for one Mac. The daemon built from it replaces the official one inside the installed app.
 Everything else in the app is the official release.
 
-- **Based on:** the `v1.2.4` tag.
+- **Based on:** the `v1.2.4` tag, with the project's `main` branch merged in as it stood on
+  2026-09-18 (`49ab4e43`). That brings two of the project's daemon changes which aren't in a
+  release yet: gap-free looped samples, and the sampler bank colour fix. It also brings a
+  `goxlr-client` command for switching sampler banks, which isn't installed, as only the daemon
+  is swapped. It still reports version 1.2.4.
 - **Installed as:** `/Applications/GoXLR Utility.app/Contents/MacOS/goxlr-daemon`, with the
   official daemon kept beside it as `goxlr-daemon.official`.
 - **Remotes:** `upstream` is the project, `origin` is a private copy holding this branch.
@@ -15,8 +19,9 @@ and swapped in again.
 
 ## The changes
 
-Each is a commit of its own, with the reason in its message. `git log v1.2.4..local-changes`
-lists them.
+Each is a commit of its own, with the reason in its message.
+`git log --first-parent --no-merges v1.2.4..local-changes` lists them, leaving out the project's
+own commits which came in with the merge.
 
 ### Speech (the buttons that speak)
 
@@ -41,6 +46,12 @@ lists them.
     It is now 256.
 - **No click when a sample is restarted or stopped part way.** What is playing fades out over a
   few milliseconds instead of jumping or being cut off.
+- **No click each time round a loop with a stop point.** Playback ran on past the stop point by up
+  to a packet (about 24ms), so a loop went back to the start from part way through a sound. What's
+  beyond the stop point is now dropped. The project's loop fix has the same fault.
+- **The Mac can sleep again once the GoXLR is unplugged.** While the sample output runs, macOS
+  won't sleep when idle. It is now closed when the GoXLR disconnects, so on battery the Mac sleeps
+  as set. See "How the sample output works" below.
 
 ### Recording a sample
 
@@ -128,7 +139,8 @@ goxlr-install-daemon --official
    are different versions. If the installer left the old version's `goxlr-daemon.official`
    behind, the tool replaces it with the new official daemon.
 5. Test by ear: a speaking button, a sample played to its end several times, a sample restarted
-   part way, and a new recording.
+   part way, and a new recording. If any pad loops, a looped sample too. Most of this can first
+   be measured without listening; see "Testing without listening" below.
 6. Push.
 
 ## Pitfalls
@@ -136,7 +148,13 @@ goxlr-install-daemon --official
 - **Stop and start the daemon through launchd only,** with
   `launchctl kickstart -k gui/$(id -u)/com.github.goxlr-on-linux.goxlr-utility`. A plain `kill` or
   `pkill` leaves the daemon half shut down and still holding its socket. If that happens,
-  `kill -KILL` it, then `kickstart`.
+  `kill -KILL` it, then `kickstart`. To keep it stopped for a while, as for an update of
+  Loopback's audio plug-in or to run a test build in its place, use
+  `launchctl bootout gui/$(id -u)/com.github.goxlr-on-linux.goxlr-utility`, and afterwards
+  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.github.goxlr-on-linux.goxlr-utility.plist`.
+- **Every start of the daemon loads the saved profile.** Volumes changed since the profile was last
+  saved go back to the saved ones, and the motorized faders move to match. They settle within a
+  step or two of where they're sent.
 - **The first start after the daemon file changes is rejected by macOS** (the crash report says
   "Code Signature Invalid" and "Launch Constraint Violation"). launchd tries again about ten
   seconds later and that start works. Wait for it before deciding anything is wrong.
@@ -164,7 +182,10 @@ On this Mac the sampler's devices, `Sample` (playback) and `Sampler` (recording)
 virtual devices, which pass their audio on to the mixer.
 
 The daemon opens its stream to `Sample` the first time a sample is played, and from then on
-leaves it running. So the `Sample` device shows as in use for as long as the daemon runs. If the
+leaves it running until the GoXLR disconnects. So while the GoXLR is connected, the `Sample`
+device shows as in use, and `pmset -g assertions` lists coreaudiod keeping the Mac from sleeping
+when idle on its account. That matters only on battery, as sleep on power is set to never. A
+sample still playing when the GoXLR disconnects has its stream closed when it finishes. If the
 stream stops asking for audio, for instance because the device went away, the next sample opens
 a new one.
 
@@ -178,7 +199,30 @@ overloads logged against streams in the last hour, and there should be none whil
 
 Before these changes there was one at the start and one at the end of every sample played.
 
+## Testing without listening
+
+The changes were checked on 2026-12-01 by recording what the daemon plays and measuring it:
+
+- **Record the `Sample` device itself.** Being a Loopback pass-through, it hands back whatever is
+  played into it, before the GoXLR, so the GoXLR's Sample volume can be set to 0 meanwhile and
+  nobody hears the test. Record it through a Core Audio IOProc on the device, and check that the
+  device's sample clock never jumps between blocks. ffmpeg's `avfoundation` input drops blocks
+  from this device, about one in twelve, which looks exactly like clicks and gaps.
+- **Use a plain tone as the sample.** A 440 Hz sine at half scale: any step between neighbouring
+  samples larger than the tone can make is a click, and silence inside a loop is a gap. One
+  220.25 cycles long ends near a peak, so without the end fade it ends with a click (the control
+  case). One exactly 220 cycles long loops seamlessly when nothing goes wrong.
+- **Press pads over HTTP.** `PlayNextSample` and `StopSamplePlayback` sent to `/api/command` take
+  the same path through the daemon as a button press does, for "play next" pads. A loop can only
+  be started by a button press, so loops were tested by driving `goxlr_audio::player::Player`
+  from a small program built as an example in the `audio` crate.
+- **Run the test build in place of the installed daemon,** from `target/release`, with
+  `--log-level debug --disable-tray true`. The option sets the level for that run only. Test
+  samples have to be inside the samples folder; the profile is saved only when asked, so pads
+  set up for a test are gone when the installed daemon loads the profile again.
+
 ## Upstream
 
 Nothing here has been offered to the project. Read its `AI_POLICY.md` before offering any of it,
-or before writing to its maintainers.
+or before writing to its maintainers. The project's issue 273 (2026-11-14, Windows) reports the
+fault fixed by "A press right at the end of a sample is no longer lost", traced to the same cause.
