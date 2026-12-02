@@ -11,7 +11,10 @@ Everything else in the app is the official release.
   is swapped. It still reports version 1.2.4.
 - **Installed as:** `/Applications/GoXLR Utility.app/Contents/MacOS/goxlr-daemon`, with the
   official daemon kept beside it as `goxlr-daemon.official`.
-- **Remotes:** `upstream` is the project, `origin` is a private copy holding this branch.
+- **Remotes:** `upstream` is the project. `origin` is the public fork,
+  <https://github.com/sg448/goxlr-utility>, where this branch is pushed and is the default branch.
+  The private copy this branch was kept in until 2026-12-02 has been deleted; everything in it is
+  in the fork.
 
 Read this file through before updating, rebuilding or reinstalling the app. Running the official
 installer puts the official daemon back, and the changes below are gone until the daemon is built
