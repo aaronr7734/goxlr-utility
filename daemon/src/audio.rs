@@ -662,6 +662,11 @@ impl Drop for AudioHandler {
         if let Some(buffered_recorder) = &self.buffered_input {
             buffered_recorder.stop();
         }
+
+        // The GoXLR has gone, so nothing will be played until it's back. A running output keeps
+        // its device in use, and while it is macOS won't let the Mac sleep when idle.
+        #[cfg(target_os = "macos")]
+        goxlr_audio::release_outputs();
     }
 }
 

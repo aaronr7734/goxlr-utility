@@ -32,6 +32,12 @@ pub fn prepare_output(device: String) {
     let _ = CpalConfiguration::get_device(Some(device), false);
 }
 
+/// Closes the outputs which are left running between samples. The next sample opens a new one.
+#[cfg(target_os = "macos")]
+pub fn release_outputs() {
+    crate::cpal::cpal_playback::release_kept_streams();
+}
+
 pub fn get_audio_inputs() -> Vec<String> {
     #[cfg(target_os = "linux")]
     {

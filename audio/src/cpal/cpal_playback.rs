@@ -87,12 +87,36 @@ struct KeptStream {
     buffer: Arc<SpscRb<f32>>,
     control: Arc<StreamControl>,
 
+    // The value of `RELEASES` when the stream was started.
+    releases: u64,
+
     _holder: mpsc::Sender<()>,
 }
 
 // The streams which nothing is playing through at the moment.
 #[cfg(target_os = "macos")]
 static IDLE_STREAMS: Mutex<Vec<KeptStream>> = Mutex::new(Vec::new());
+
+// How many times the kept streams have been released. A stream started before the last release,
+// which was still playing when it happened, is closed when it finishes rather than kept.
+#[cfg(target_os = "macos")]
+static RELEASES: AtomicU64 = AtomicU64::new(0);
+
+/// Closes the streams kept running between playbacks, and any still playing when they finish.
+/// While a stream runs its device is in use, which keeps macOS from sleeping when idle.
+#[cfg(target_os = "macos")]
+pub(crate) fn release_kept_streams() {
+    RELEASES.fetch_add(1, Ordering::Relaxed);
+
+    let released = match IDLE_STREAMS.lock() {
+        Ok(mut idle) => std::mem::take(&mut *idle),
+        Err(_) => return,
+    };
+
+    if !released.is_empty() {
+        debug!("Closing {} Kept Playback Stream(s)", released.len());
+    }
+}
 
 #[cfg(target_os = "macos")]
 impl KeptStream {
@@ -115,6 +139,7 @@ impl KeptStream {
     }
 
     fn start(device: Option<String>, spec: SignalSpec) -> Result<Self> {
+        let releases = RELEASES.load(Ordering::Relaxed);
         let control = Arc::new(StreamControl::new());
         let (started, starting) = mpsc::channel();
         let (holder, held) = mpsc::channel::<()>();
@@ -148,6 +173,8 @@ impl KeptStream {
             stream_closed,
             buffer,
             control,
+
+            releases,
 
             _holder: holder,
         })
@@ -190,6 +217,7 @@ impl KeptStream {
         // mustn't be left to be heard at the start of whatever plays next.
         if self.cut_short()
             && self.is_running()
+            && self.releases == RELEASES.load(Ordering::Relaxed)
             && let Ok(mut idle) = IDLE_STREAMS.lock()
         {
             idle.push(self);
