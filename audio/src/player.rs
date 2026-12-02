@@ -413,6 +413,18 @@ impl Player {
                             }
                         }
 
+                        // A packet can run on past the stop point. What's beyond it isn't played,
+                        // so that a loop goes back to the start from exactly there, rather than
+                        // part way through a sound, which is heard as a click. The output is
+                        // always stereo, so whole pairs of samples are kept.
+                        if let Some(stop_sample) = stop_sample
+                            && samples_processed + samples.len() as u64 > stop_sample
+                        {
+                            let keep = (stop_sample.saturating_sub(samples_processed) as usize)
+                                .next_multiple_of(2);
+                            samples.truncate(keep);
+                        }
+
                         if let Some((end, length)) = fade_out
                             && samples_processed + samples.len() as u64 + length > end
                         {
