@@ -240,6 +240,24 @@ The changes were checked on 2026-12-01 by recording what the daemon plays and me
   samples have to be inside the samples folder; the profile is saved only when asked, so pads
   set up for a test are gone when the installed daemon loads the profile again.
 
+## GitHub's build check
+
+The project's `Build & Test` workflow (`cargo check`, `cargo fmt --check`, and a strict
+`cargo clippy` on Linux, macOS, and Windows) was run once on 2026-12-02, on this branch and, as a
+control, on the project's `main`. Both gave the same results:
+
+- Linux and macOS build, and the formatting check passes.
+- The clippy step fails on two lines of the project's own code, which a newer clippy flags:
+  `daemon/src/profile.rs` (Linux) and `audio/src/cpal/cpal_config.rs` (macOS). They are left as
+  they are, to keep merges simple; the project is likely to fix them itself.
+- On Windows, `tolk-sys` (pulled in by the `tts` crate's `tolk` feature) fails to build on
+  GitHub's current Windows machine, before any of the project's code is reached. The project's
+  last successful run, on 2026-09-18, was on an earlier machine.
+
+Every run would fail for these reasons, and GitHub emails the owner each time, so the workflow is
+switched off on the fork, as are the two release workflows. To recheck, switch `Build & Test` on
+from the fork's Actions tab and push the branch under a temporary name.
+
 ## Upstream
 
 Nothing here has been offered to the project. Read its `AI_POLICY.md` before offering any of it,
