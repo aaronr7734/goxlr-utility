@@ -254,9 +254,11 @@ control, on the project's `main`. Both gave the same results:
   GitHub's current Windows machine, before any of the project's code is reached. The project's
   last successful run, on 2026-09-18, was on an earlier machine.
 
-Every run would fail for these reasons, and GitHub emails the owner each time, so the workflow is
-switched off on the fork, as are the two release workflows. To recheck, switch `Build & Test` on
-from the fork's Actions tab and push the branch under a temporary name.
+Every run would fail for these reasons, and GitHub emails the owner each time, so GitHub Actions
+is switched off for the whole fork (Settings, Actions, General). Switching off single workflows
+didn't last: the next push turned `Build & Test` back on. The two release workflows are also
+switched off individually. To recheck, switch Actions on there, then push the branch under a
+temporary name and delete that branch afterwards.
 
 ## Upstream
 
