@@ -250,9 +250,15 @@ control, on the project's `main`. Both gave the same results:
 - The clippy step fails on two lines of the project's own code, which a newer clippy flags:
   `daemon/src/profile.rs` (Linux) and `audio/src/cpal/cpal_config.rs` (macOS). They are left as
   they are, to keep merges simple; the project is likely to fix them itself.
-- On Windows, `tolk-sys` (pulled in by the `tts` crate's `tolk` feature) fails to build on
-  GitHub's current Windows machine, before any of the project's code is reached. The project's
-  last successful run, on 2026-09-18, was on an earlier machine.
+- On Windows, `tolk-sys` 0.2.2 (pulled in by the `tts` crate's `tolk` feature) fails to build,
+  before any of the project's code is reached. Its build script finds the folder for finished
+  programs by going three folders up from its `OUT_DIR`, and copies Tolk's DLLs there and into an
+  `examples` folder beside it. Rust 1.100 nests build-script folders one level deeper
+  (`build/tolk-sys/<hash>/out` rather than `build/tolk-sys-<hash>/out`), so it lands in the wrong
+  folder, the `examples` folder isn't there, and the copy fails ("The system cannot find the path
+  specified"). The project's last successful run, on 2026-09-18, used Rust 1.98.1. `tolk-sys` was
+  last released in 2020. Replacing `tts` and Tolk with Prism (<https://github.com/ethindp/prism>,
+  through the `prismer` crate) is planned; that removes `tolk-sys` altogether.
 
 Every run would fail for these reasons, and GitHub emails the owner each time, so GitHub Actions
 is switched off for the whole fork (Settings, Actions, General). Switching off single workflows
