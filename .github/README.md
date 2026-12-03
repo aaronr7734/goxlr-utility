@@ -53,9 +53,8 @@ Built and tested on macOS 27.2.1 on Apple Silicon, with a full-size GoXLR. The s
 changes were checked by recording what the daemon plays and measuring it, and then by ear. Nothing
 has been tested on Linux, Windows, or Intel Macs.
 
-On GitHub's build machines, the fork builds on Linux and macOS, as the project's own code does.
-Windows couldn't be checked: there, the project's own code currently fails to build as well, in a
-speech library it depends on.
+GitHub checks every change on Linux, macOS, and Windows: the fork builds on all three and passes
+the project's formatting and style checks. That shows it builds; it doesn't show it works there.
 
 The fork follows the project's version 1.2.4, with its later unreleased changes up to
 September 2026.
