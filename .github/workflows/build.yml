@@ -5,7 +5,8 @@ on: [ push, pull_request, workflow_call ]
 jobs:
   check_linux:
     name: Checking for Linux
-    runs-on: ubuntu-22.04
+    # Prism is C++23, which needs a newer GCC than Ubuntu 22.04's.
+    runs-on: ubuntu-24.04
     steps:
       - name: "Install Dependencies"
         run: |
