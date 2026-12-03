@@ -2,38 +2,32 @@ use crate::settings::SettingsHandle;
 use crate::shutdown::Shutdown;
 use anyhow::Result;
 use log::{debug, info, warn};
-use std::time::Duration;
+use std::sync::mpsc;
+use std::thread;
 use tokio::sync::mpsc::Receiver;
-use tokio::time;
 
 #[cfg(feature = "tts")]
-use tts::Tts;
+use prismer::{Backend, BackendId, Error, Features, Prism};
 
 #[allow(clippy::upper_case_acronyms)]
 pub(crate) struct TTS {
     settings: SettingsHandle,
-    tts: Option<Tts>,
+    speaker: Option<Speaker>,
 }
 
 impl TTS {
     pub fn new(settings: SettingsHandle) -> Result<TTS> {
         Ok(Self {
             settings,
-            tts: None,
+            speaker: None,
         })
     }
 
     pub async fn listen(&mut self, mut rx: Receiver<String>, mut shutdown: Shutdown) {
-        #[cfg(feature = "tts")]
         self.warm_up().await;
-
-        let mut ticker = time::interval(Duration::from_secs(5));
 
         loop {
             tokio::select! {
-                _ = ticker.tick() => {
-                    //self.check_active().await;
-                },
                 () = shutdown.recv() => {
                     info!("Shutting down TTS Service");
                     return;
@@ -48,47 +42,9 @@ impl TTS {
 
     /// The first thing spoken on macOS is held up while the voice loads. When speech is turned on,
     /// load it as the service starts, by saying something with the volume at nothing.
-    #[cfg(feature = "tts")]
     async fn warm_up(&mut self) {
-        if !cfg!(target_os = "macos") || self.settings.get_tts_enabled().await != Some(true) {
-            return;
-        }
-
-        // An empty message says nothing, but sets up the voice and rate.
-        self.speak_tts(String::new()).await;
-
-        // The volume is read as each message is spoken, so it can go straight back afterwards.
-        if let Some(tts) = &mut self.tts
-            && let Ok(volume) = tts.get_volume()
-            && tts.set_volume(tts.min_volume()).is_ok()
-        {
-            let _ = tts.speak("ready", true);
-            let _ = tts.set_volume(volume);
-        }
-    }
-
-    // So this is problematic due to a bug in `windows::Media::Playback::MediaPlayer`. Dropping
-    // a MediaPlayer instance does not correctly clean up left over resources, resulting in
-    // huge numbers of MediaPlayers spawning if I try to drop them.
-    #[allow(dead_code)]
-    async fn check_active(&mut self) {
-        if let Some(tts) = &self.tts {
-            // If the follow get_tts_enabled code returns 'None', this code doesn't exist,
-            // as they're both behind the same TTS feature flag!
-            if let Some(enabled) = self.settings.get_tts_enabled().await {
-                // We're no longer enabled, teardown the TTS handler..
-                if !enabled {
-                    self.tts.take();
-                    return;
-                }
-            }
-
-            if let Ok(speaking) = tts.is_speaking() {
-                // If we're not currently speaking, teardown the TTS handler
-                if !speaking {
-                    self.tts.take();
-                }
-            }
+        if cfg!(target_os = "macos") && self.settings.get_tts_enabled().await == Some(true) {
+            self.send(Request::WarmUp);
         }
     }
 
@@ -98,81 +54,218 @@ impl TTS {
     any normal behaviours because TTS didn't work.
      */
     pub async fn speak_tts(&mut self, message: String) {
-        if self.settings.get_tts_enabled().await.is_none() {
-            // TTS isn't available..
+        // This is None when the TTS feature isn't in the build.
+        if self.settings.get_tts_enabled().await != Some(true) {
             return;
         }
+        self.send(Request::Speak(message));
+    }
 
-        if !self.settings.get_tts_enabled().await.unwrap() {
+    /// Hands a request to the speech thread, starting it if it isn't running. If it has stopped,
+    /// because the backend couldn't be started, the next request starts it again.
+    fn send(&mut self, request: Request) {
+        if self.speaker.is_none() {
+            self.speaker = Speaker::start();
+        }
+        if let Some(speaker) = &self.speaker
+            && speaker.requests.send(request).is_err()
+        {
+            self.speaker = None;
+        }
+    }
+}
+
+enum Request {
+    Speak(String),
+    WarmUp,
+}
+
+/// The thread which speaks. Prism's objects must stay on the thread which made them, so the
+/// thread makes them, and everything to be spoken is handed to it.
+struct Speaker {
+    requests: mpsc::Sender<Request>,
+}
+
+impl Speaker {
+    fn start() -> Option<Self> {
+        let (requests, received) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("tts".to_string())
+            .spawn(move || speak_requests(received));
+
+        match spawned {
+            Ok(_) => Some(Self { requests }),
+            Err(e) => {
+                warn!("Unable to start the TTS thread: {}", e);
+                None
+            }
+        }
+    }
+}
+
+#[cfg(feature = "tts")]
+fn speak_requests(requests: mpsc::Receiver<Request>) {
+    let prism = match Prism::new() {
+        Ok(prism) => prism,
+        Err(e) => {
+            warn!("Unable to Spawn TTS instance: {:?}", e);
             return;
         }
+    };
+    let Some(backend) = open_backend(&prism) else {
+        return;
+    };
+    configure(&prism, &backend);
 
-        if self.tts.is_none() {
-            let tts = match Tts::default() {
-                Ok(mut tts) => {
-                    if cfg!(target_os = "macos") {
-                        // The maximum rate is unintelligible with current macOS voices, so use
-                        // the rate in GOXLR_TTS_RATE when it is set, and a slower default if not.
-                        let rate = std::env::var("GOXLR_TTS_RATE")
-                            .ok()
-                            .and_then(|value| value.parse::<f32>().ok())
-                            .filter(|rate| *rate > 0.0)
-                            .unwrap_or(0.8);
-                        let _ = tts.set_rate(rate.min(tts.max_rate()));
-
-                        // With no voice chosen, macOS speaks with a fallback voice instead of
-                        // the system voice. Choose the one in GOXLR_TTS_VOICE (an identifier or
-                        // a name), or Reed when it is not set.
-                        #[cfg(feature = "tts")]
-                        {
-                            let wanted = std::env::var("GOXLR_TTS_VOICE")
-                                .unwrap_or_else(|_| "com.apple.eloquence.en-US.Reed".to_string());
-                            if let Ok(voices) = tts.voices() {
-                                let voice = voices
-                                    .iter()
-                                    .find(|voice| voice.id().eq_ignore_ascii_case(&wanted))
-                                    .or_else(|| {
-                                        voices.iter().find(|voice| {
-                                            voice.name().eq_ignore_ascii_case(&wanted)
-                                        })
-                                    });
-                                match voice {
-                                    Some(voice) => match tts.set_voice(voice) {
-                                        Ok(()) => {
-                                            info!("TTS voice: {}, rate: {}", voice.id(), rate)
-                                        }
-                                        Err(e) => {
-                                            warn!("Unable to set TTS voice {}: {:?}", wanted, e)
-                                        }
-                                    },
-                                    None => {
-                                        warn!("TTS voice {} not found, using the default", wanted)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    tts
+    while let Ok(request) = requests.recv() {
+        match request {
+            Request::Speak(message) => {
+                if let Err(e) = backend.speak(&message, true) {
+                    warn!("Error Sending TTS: {:?}", e);
                 }
-                Err(e) => {
-                    warn!("Unable to Spawn TTS instance: {:?}", e);
-                    return;
-                }
-            };
-            self.tts.replace(tts);
-        }
-
-        // This should, in 100% of cases, be true..
-        if let Some(tts) = &mut self.tts {
-            if let Err(e) = tts.stop() {
-                warn!("Error Stopping TTS {:?}", e);
-                return;
             }
-
-            if let Err(e) = tts.speak(message, true) {
-                warn!("Error Sending TTS: {:?}", e);
-            }
+            Request::WarmUp => warm_up(&backend),
         }
+    }
+}
+
+#[cfg(not(feature = "tts"))]
+fn speak_requests(_requests: mpsc::Receiver<Request>) {
+    warn!("TTS Feature is not enabled in build, TTS will not work.");
+}
+
+/// Chooses the backend: the one named in GOXLR_TTS_BACKEND, where "best" means the user's screen
+/// reader when one is running and a speech engine otherwise. Without it, macOS uses AVSpeech, so
+/// that the voice and rate below apply rather than VoiceOver's, and elsewhere the best backend is
+/// used, which speaks through the user's screen reader when one is running.
+#[cfg(feature = "tts")]
+fn open_backend(prism: &Prism) -> Option<Backend<'_>> {
+    let wanted = std::env::var("GOXLR_TTS_BACKEND")
+        .ok()
+        .filter(|name| !name.trim().is_empty());
+
+    let chosen = match wanted.as_deref().map(str::trim) {
+        Some(name) if name.eq_ignore_ascii_case("best") => None,
+        Some(name) => match prism.backend_id_by_name(name) {
+            Ok(id) => Some(id),
+            Err(_) => {
+                warn!("TTS backend {} not found, using the best available", name);
+                None
+            }
+        },
+        None if cfg!(target_os = "macos") => Some(BackendId::AV_SPEECH),
+        None => None,
+    };
+
+    if let Some(id) = chosen {
+        match prism.create(id) {
+            Ok(backend) => match backend.initialize() {
+                Ok(()) | Err(Error::AlreadyInitialized) => return Some(backend),
+                Err(e) => warn!("Unable to start TTS backend {}: {:?}", backend.name(), e),
+            },
+            Err(e) => warn!("Unable to create TTS backend: {:?}", e),
+        }
+    }
+
+    match prism.create_best() {
+        Ok(backend) => Some(backend),
+        Err(e) => {
+            warn!("No TTS backend is available: {:?}", e);
+            None
+        }
+    }
+}
+
+/// Speech engines speak at full volume. On AVSpeech the rate and voice are chosen too: the maximum
+/// rate is unintelligible with current macOS voices, and with no voice chosen macOS speaks with a
+/// fallback voice instead of the system voice. Screen readers keep their user's own settings.
+#[cfg(feature = "tts")]
+fn configure(prism: &Prism, backend: &Backend) {
+    info!("TTS backend: {}", backend.name());
+
+    if backend.supports(Features::IS_SPEECH_ENGINE | Features::SET_VOLUME) {
+        let _ = backend.set_volume(1.0);
+    }
+
+    if prism.backend_name(BackendId::AV_SPEECH).as_deref() != Some(backend.name().as_str()) {
+        return;
+    }
+
+    // The rate in GOXLR_TTS_RATE when it is set, and a slower default if not.
+    let rate = std::env::var("GOXLR_TTS_RATE")
+        .ok()
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|rate| *rate > 0.0)
+        .unwrap_or(0.8)
+        .min(1.0);
+    let _ = backend.set_rate(rate);
+
+    let (name, language) = wanted_voice();
+    let voices = backend.voices().unwrap_or_default();
+    let voice = voices.iter().find(|voice| {
+        voice.name.eq_ignore_ascii_case(&name)
+            && language.as_deref().is_none_or(|wanted| {
+                voice
+                    .language
+                    .as_deref()
+                    .is_some_and(|language| language.eq_ignore_ascii_case(wanted))
+            })
+    });
+
+    match voice {
+        Some(voice) => match backend.set_voice(voice.id) {
+            Ok(()) => info!(
+                "TTS voice: {} ({}), rate: {}",
+                voice.name,
+                voice.language.as_deref().unwrap_or("no language"),
+                rate
+            ),
+            Err(e) => warn!("Unable to set TTS voice {}: {:?}", name, e),
+        },
+        None => warn!("TTS voice {} not found, using the default", name),
+    }
+}
+
+/// The voice in GOXLR_TTS_VOICE, or Reed in US English when it is not set. It can be a name
+/// ("Reed"), a name with a language ("Reed (en-US)"), or an Apple voice identifier, as earlier
+/// versions took ("com.apple.eloquence.en-US.Reed"), from which the name and language are read.
+#[cfg(feature = "tts")]
+fn wanted_voice() -> (String, Option<String>) {
+    let value = std::env::var("GOXLR_TTS_VOICE")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "Reed (en-US)".to_string());
+    let value = value.trim();
+
+    if let Some((name, rest)) = value.split_once('(')
+        && let Some(language) = rest.trim_end().strip_suffix(')')
+    {
+        return (name.trim().to_string(), Some(language.trim().to_string()));
+    }
+
+    if value.starts_with("com.apple.") {
+        let mut parts = value.rsplit('.');
+        if let (Some(name), Some(language)) = (parts.next(), parts.next()) {
+            let language = language.contains('-').then(|| language.to_string());
+            return (name.to_string(), language);
+        }
+    }
+
+    (value.to_string(), None)
+}
+
+/// The first thing spoken is held up while the voice loads, so say something with the volume at
+/// nothing. The volume is read as each message is spoken, so it can go straight back afterwards.
+#[cfg(feature = "tts")]
+fn warm_up(backend: &Backend) {
+    if !backend.supports(Features::SET_VOLUME | Features::GET_VOLUME) {
+        return;
+    }
+    if let Ok(volume) = backend.volume()
+        && backend.set_volume(0.0).is_ok()
+    {
+        let _ = backend.speak("ready", true);
+        let _ = backend.set_volume(volume);
     }
 }
 
@@ -184,40 +277,4 @@ pub async fn spawn_tts_service(settings: SettingsHandle, rx: Receiver<String>, s
         return;
     }
     tts.unwrap().listen(rx, shutdown).await;
-}
-
-/*
-Below is a 'Dummy' implementation of the Tts struct, which is a simple 'Nothing' for use if the
-actual Tts package isn't included.
- */
-
-#[cfg(not(feature = "tts"))]
-struct Tts {}
-
-#[cfg(not(feature = "tts"))]
-impl Tts {
-    fn default() -> Result<Self> {
-        warn!("TTS Feature is not enabled in build, TTS will not work.");
-        Ok(Self {})
-    }
-
-    pub fn stop(&self) -> Result<()> {
-        Ok(())
-    }
-
-    pub fn is_speaking(&self) -> Result<bool> {
-        Ok(true)
-    }
-
-    pub fn speak(&self, _: String, _: bool) -> Result<()> {
-        Ok(())
-    }
-
-    pub fn set_rate(&mut self, _rate: f32) -> Result<()> {
-        Ok(())
-    }
-
-    pub fn max_rate(&self) -> f32 {
-        0.
-    }
 }
