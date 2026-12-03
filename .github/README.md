@@ -14,6 +14,11 @@ download links lead to the official releases, which don't include these fixes.
 
 ### On every system
 
+- **Announcements speak through your screen reader.** The spoken button announcements now use
+  [Prism](https://github.com/ethindp/prism), which speaks through the screen reader you're running,
+  such as JAWS, NVDA, or Orca, with its own voice and settings, and through a speech engine when
+  none is running. On macOS, Apple's speech engine is used unless you choose otherwise (see
+  "Settings"). This replaces Tolk, which no longer builds with current Rust.
 - **No click at the end of a sample.** The last 10 milliseconds fade out, so a sample which stops
   part way through a sound no longer ends with a click.
 - **A press right at the end of a sample is no longer lost.** It restarts the sample, as a press
@@ -39,8 +44,8 @@ download links lead to the official releases, which don't include these fixes.
 - **The Mac still sleeps on battery.** While the sample output runs, macOS won't sleep when idle,
   so it is closed when the GoXLR is unplugged.
 - **Clearer spoken announcements.** Speech runs at a rate of 0.8 rather than the maximum, in the
-  Eloquence Reed voice, and the first announcement isn't delayed. If Reed isn't available, macOS's
-  default voice is used. Both can be changed; see "Settings" below.
+  Eloquence Reed voice at full volume, and the first announcement isn't delayed. If Reed isn't
+  available, macOS's default voice is used. All of this can be changed; see "Settings" below.
 
 ## Status
 
@@ -67,8 +72,10 @@ Utility app. Everything else is the official app.
 2. Install what the build needs, with [Homebrew](https://brew.sh):
 
    ```sh
-   brew install rust libusb pkgconf
+   brew install rust libusb pkgconf cmake
    ```
+
+   CMake builds Prism, the speech library, into the daemon.
 
 3. Build the daemon:
 
@@ -125,8 +132,12 @@ Reinstalling the official package does the same.
 The new defaults are built in, and none of them appear in the app. Each can be replaced by an
 environment variable, which the daemon reads when it starts:
 
-- `GOXLR_TTS_RATE`, default `0.8`: the speech rate. Higher is faster.
-- `GOXLR_TTS_VOICE`, default `com.apple.eloquence.en-US.Reed`: a voice's identifier or its name.
+- `GOXLR_TTS_RATE`, default `0.8`: the speech rate for Apple's speech engine. Higher is faster.
+- `GOXLR_TTS_VOICE`, default `Reed (en-US)`: the voice for Apple's speech engine, as a name, a
+  name with its language, or an Apple voice identifier such as `com.apple.eloquence.en-US.Reed`.
+- `GOXLR_TTS_BACKEND`: what to speak through, by Prism's name for it, such as `VoiceOver`, or
+  `best` for your screen reader whenever one is running. Without it, macOS uses Apple's speech
+  engine and other systems use `best`.
 - `GOXLR_RECORD_THRESHOLD_DB`, default `-45`: how loud a sound must be to start a recording.
 
 To try a value, set it for the login session, then stop the daemon (step 4) and open the app:
@@ -140,8 +151,9 @@ That lasts until you log out.
 ## Other systems
 
 The fixes listed under "On every system" are in code shared by all systems, so a build for Linux
-or Windows includes them. Follow the "Building" section of the project's README. They have only
-been tested on macOS.
+or Windows includes them. Follow the "Building" section of the project's README. Building Prism
+also needs CMake and a recent compiler with C++23 support, and on Linux the D-Bus development
+files (`libdbus-1-dev` on Debian and Ubuntu). They have only been tested on macOS.
 
 ## More detail
 

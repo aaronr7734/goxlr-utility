@@ -33,12 +33,28 @@ own commits which came in with the merge.
 
 ### Speech (the buttons that speak)
 
+- **Spoken through Prism.** The daemon speaks through
+  [Prism](https://github.com/ethindp/prism), by way of the `prismer` crate, instead of the `tts`
+  crate and its Windows backend, Tolk. Prism speaks through the user's screen reader when one is
+  running, and a speech engine otherwise: on Windows JAWS, NVDA, System Access, and others; on
+  macOS VoiceOver or AVSpeech; on Linux Orca, Speech Dispatcher, or Spiel. Tolk no longer built
+  with Rust 1.100 (see "GitHub's build check" below). Prism is built from source into the daemon,
+  which needs CMake. Its objects must stay on the thread which made them, so speech has a thread
+  of its own, which the service hands each message to.
+- **AVSpeech on macOS.** macOS uses AVSpeech, chosen explicitly, so that VoiceOver doesn't take
+  over when it is running; `GOXLR_TTS_BACKEND` changes that (see "Settings"). Speech engines are
+  set to full volume, which Prism doesn't default to. Screen readers keep their own settings.
 - **Rate.** macOS speech ran at its maximum rate, which can't be understood with current voices.
   It now runs at 0.8.
 - **Voice.** With no voice chosen, macOS falls back to a voice other than the system one. The
-  daemon now chooses Eloquence Reed.
+  daemon now chooses Eloquence Reed, in US English.
 - **No delay on the first thing spoken.** The voice is loaded as the daemon starts, by saying a
   word at no volume.
+
+The switch to Prism was checked on 2026-12-02 by rendering the same sentence to memory with the
+old settings (AVSpeechSynthesizer, Reed, rate 0.8, volume 1, pitch 1) and through Prism as the
+daemon configures it: the two matched sample for sample, apart from a 5ms fade-in which Prism adds
+when rendering to memory only. Live speech hands the utterance straight to AVSpeechSynthesizer.
 
 ### Sample playback
 
@@ -71,8 +87,13 @@ own commits which came in with the merge.
 The defaults are built in. None of these appear in the app's interface. Each can be replaced by
 an environment variable, which the daemon reads when it starts:
 
-- `GOXLR_TTS_RATE`, default `0.8`: the speech rate. Higher is faster.
-- `GOXLR_TTS_VOICE`, default `com.apple.eloquence.en-US.Reed`: a voice's identifier or its name.
+- `GOXLR_TTS_RATE`, default `0.8`: the AVSpeech speech rate. Higher is faster.
+- `GOXLR_TTS_VOICE`, default `Reed (en-US)`: the AVSpeech voice, as a name, a name with its
+  language, or an Apple voice identifier such as `com.apple.eloquence.en-US.Reed`, from which the
+  name and language are taken.
+- `GOXLR_TTS_BACKEND`: the Prism backend to speak through, by name (such as `VoiceOver` or
+  `AVSpeech`), or `best` for the user's screen reader when one is running and a speech engine
+  otherwise. Without it, macOS uses AVSpeech and other systems use `best`.
 - `GOXLR_RECORD_THRESHOLD_DB`, default `-45`: how loud a sound must be to start a recording.
 
 To try a value, set it for the login session and restart the daemon:
@@ -85,8 +106,8 @@ launchctl kickstart -k gui/$(id -u)/com.github.goxlr-on-linux.goxlr-utility
 That lasts until logout. To keep a value, change the default in the code (`daemon/src/tts.rs`,
 `audio/src/recorder.rs`), commit, and rebuild.
 
-When speech is first used the daemon's log records the voice and rate it chose, as
-`TTS voice: ..., rate: ...`.
+When speech is first used the daemon's log records the backend it chose, as `TTS backend: ...`,
+and on AVSpeech the voice and rate, as `TTS voice: Reed (en-US), rate: 0.8`.
 
 ## Build and install
 
@@ -101,7 +122,8 @@ That file is the reference for the exact steps. In order, it:
 
 1. Refuses to go on unless this folder is on `local-changes` with nothing uncommitted.
 2. Builds the daemon with `LIBUSB_STATIC=1 cargo build --release --all-features -p goxlr-daemon`.
-   That needs Homebrew's `rust` and `libusb`. `LIBUSB_STATIC=1` builds libusb into the daemon, as
+   That needs Homebrew's `rust`, `libusb`, and `cmake` (for Prism, which is built into the
+   daemon). `LIBUSB_STATIC=1` builds libusb into the daemon, as
    the official one has it. Without it the daemon depends on Homebrew's copy.
 3. Checks the build: the same version as the app, containing the changes, and not depending on
    Homebrew.
