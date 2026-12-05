@@ -43,5 +43,8 @@
 
         <key>NSHighResolutionCapable</key>
         <true/>
+
+        <key>NSMicrophoneUsageDescription</key>
+        <string>GoXLR Utility records from the GoXLR Sampler input when you hold a sample button.</string>
     </dict>
 </plist>

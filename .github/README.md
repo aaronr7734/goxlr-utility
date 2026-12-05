@@ -43,6 +43,10 @@ download links lead to the official releases, which don't include these fixes.
   sometimes couldn't keep up with.
 - **The Mac still sleeps on battery.** While the sample output runs, macOS won't sleep when idle,
   so it is closed when the GoXLR is unplugged.
+- **Sample recording works.** The app didn't tell macOS why it uses the microphone, so macOS
+  refused the daemon every input without asking. Recordings came out silent and the daemon threw
+  them away. Step 6 of the install below adds the explanation to the official app, and macOS
+  then asks once for permission. Packages built from the fork include it already.
 - **Clearer spoken announcements.** Speech runs at a rate of 0.8 rather than the maximum, in the
   Eloquence Reed voice at full volume, and the first announcement isn't delayed. If Reed isn't
   available, macOS's default voice is used. All of this can be changed; see "Settings" below.
@@ -102,10 +106,22 @@ Utility app. Everything else is the official app.
 
    The `mv` line is what keeps the official daemon. Leave it out when the daemon in the app is
    already one you built from this fork, or the official one beside it would be overwritten.
-6. Open the GoXLR Utility app, which starts the daemon again. macOS sometimes refuses the first
+6. Let the app ask for the microphone, which sample recording needs. The official app doesn't
+   say why it uses the microphone, so macOS refuses it without asking. Add the explanation and
+   sign the app again:
+
+   ```sh
+   PLIST="/Applications/GoXLR Utility.app/Contents/Info.plist"
+   sudo /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'GoXLR Utility records from the GoXLR Sampler input when you hold a sample button.'" "$PLIST"
+   sudo codesign -f -s - "/Applications/GoXLR Utility.app"
+   ```
+
+   PlistBuddy says the entry already exists if this was done before; that's fine. Reinstalling
+   the official app removes it.
+7. Open the GoXLR Utility app, which starts the daemon again. macOS sometimes refuses the first
    start after a program file has changed; if the daemon doesn't start, wait ten seconds and open
-   the app again.
-7. Check that the daemon in the app is the one you built, and that it's running:
+   the app again. When macOS asks whether GoXLR Utility may use the microphone, allow it.
+8. Check that the daemon in the app is the one you built, and that it's running:
 
    ```sh
    cmp target/release/goxlr-daemon "$APP/goxlr-daemon" && echo "The fork's daemon is installed."
